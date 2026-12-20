@@ -1,0 +1,11 @@
+# 本地凭据与运行期文件，切勿提交
+/sb6-settings.json
+/state.json
+/config.json
+/exports/
+.env
+.env.*
+*.key
+*.pem
+__pycache__/
+/.work/
