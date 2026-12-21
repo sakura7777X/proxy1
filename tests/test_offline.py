@@ -246,13 +246,13 @@ with tempfile.TemporaryDirectory() as temp:
         rolled = '已回滚' in str(exc)
     after = [(pathlib.Path(temp) / x).read_bytes() for x in ('state.json', 'config.json')]
     R.check('新配置启动失败 → 报错并回滚，文件与原来逐字节一致，且重启回旧配置',
-            rolled and before == after and calls == ['restart sb6.service', 'restart sb6.service'], calls)
+            rolled and before == after and [x for x in calls if 'reset-failed' not in x] == ['restart sb6.service'] * 2, calls)
     calls.clear()
     sb6.alive = lambda state, timeout=25: True
     sb6.apply(copy.deepcopy(changed))
     R.check('新配置启动成功 → 落盘并重写导出文件',
             json.loads((pathlib.Path(temp) / 'config.json').read_text(encoding='utf-8'))['inbounds'][4]['listen_port'] == 2096
-            and calls == ['restart sb6.service', 'exports'], calls)
+            and calls == ['reset-failed sb6.service', 'restart sb6.service', 'exports'], calls)
     broken = copy.deepcopy(changed)
     broken['reality']['private'] = 'not-a-key'
     stamp = (pathlib.Path(temp) / 'config.json').read_bytes()

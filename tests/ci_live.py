@@ -18,8 +18,10 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import harness  # noqa: E402
@@ -203,8 +205,8 @@ code, out = sb('install', '--settings', settings, '--core-archive', ARCHIVE)
 R.check('设置文件安装成功', code == 0, out[-1500:])
 if code == 0:
     st = state()
-    R.check('只监听启用的三个协议，端口为自定义值', listening_set(st) == {'reality', 'hy2', 'trojan'}
-            and st['settings']['ports']['trojan'] == 9443 and listening(9443) and not listening(2053) and not listening(443))
+    R.check('只监听启用的三个协议，端口为自定义值', listening(8443) and listening(8443, True) and listening(9443)
+            and not any(listening(x) for x in (443, 2053, 2083)) and not listening(443, True))
     links = (EXPORTS / 'links.txt').read_text().split()
     R.check('导出三条链接且使用自定义节点名', len(links) == 3 and all('#CI-' in x for x in links), links)
     traffic('设置文件安装')
@@ -337,5 +339,77 @@ code, out = cli('uninstall', '--purge')
 R.check('uninstall --purge：服务/文件/账户全部删除', code == 0 and absent() and not active(), out)
 R.check('purge 不触碰无关文件，端口全部释放', sentinel.read_text() == 'keep' and not any(listening(x) for x in (443, 8443, 2096, 2083)))
 sentinel.unlink()
+
+print('== H. 域名模式：对本机 ACME 测试 CA（Let\'s Encrypt 官方的 Pebble）走完整 HTTP-01 签发与严格校验')
+# 真实 Let's Encrypt 需要真实域名，CI 无法提供；这里用同一协议（RFC 8555）的官方测试 CA 代替：
+# sing-box 在加固的 systemd 单元内以非 root 身份绑定 TCP 80 应答 HTTP-01，证书链由系统信任库校验。
+DOMAIN = 'sb6-ci.example.net'
+PEBBLE = {'amd64': '7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2',
+          'arm64': '1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47'}
+CA_DIR = pathlib.Path('/usr/local/share/ca-certificates')
+hosts_before = pathlib.Path('/etc/hosts').read_text()
+try:
+    bundle = harness.download(f'https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-{arch}.tar.gz',
+                              TEMP / 'pebble.tar.gz', PEBBLE[arch])
+    pebble = harness.WORK / 'pebble'
+    with tarfile.open(bundle) as tar:
+        member = next(x for x in tar.getmembers() if x.isfile() and x.name.rsplit('/', 1)[-1] == 'pebble')
+        pebble.write_bytes(tar.extractfile(member).read())
+    pebble.chmod(0o755)
+    code, out = sh('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+                   '-keyout', TEMP / 'pebble-key.pem', '-out', TEMP / 'pebble-cert.pem', '-days', '2',
+                   '-subj', '/CN=sb6-ci pebble endpoint', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1')
+    assert code == 0, out
+    CA_DIR.mkdir(parents=True, exist_ok=True)
+    (CA_DIR / 'sb6-ci-endpoint.crt').write_text((TEMP / 'pebble-cert.pem').read_text())
+    assert sh('update-ca-certificates')[0] == 0
+    (TEMP / 'pebble.json').write_text(json.dumps({'pebble': {
+        'listenAddress': '127.0.0.1:14000', 'managementListenAddress': '127.0.0.1:15000',
+        'certificate': str(TEMP / 'pebble-cert.pem'), 'privateKey': str(TEMP / 'pebble-key.pem'),
+        'httpPort': 80, 'tlsPort': 443, 'ocspResponderURL': '', 'externalAccountBindingRequired': False}}))
+    os.environ.update(PEBBLE_VA_NOSLEEP='1', PEBBLE_WFE_NONCEREJECT='0')
+    with harness.process([pebble, '-config', TEMP / 'pebble.json'], 14000, TEMP / 'pebble.log', settle=1.0):
+        with urllib.request.urlopen('https://127.0.0.1:15000/roots/0', timeout=10) as response:
+            (CA_DIR / 'sb6-ci-root.crt').write_bytes(response.read())
+        assert sh('update-ca-certificates')[0] == 0
+        with open('/etc/hosts', 'a') as hosts:
+            hosts.write(f'\n127.0.0.1 {DOMAIN}\n')
+        settings.write_text(json.dumps({'domain': DOMAIN, 'email': 'ci@example.net', 'reality_host': 'www.microsoft.com',
+                                        'acme_ca': 'https://127.0.0.1:14000/dir'}))
+        code, out = sb('install', '--settings', settings, '--skip-dns-check', '--core-archive', ARCHIVE)
+        R.check('域名模式安装：ACME HTTP-01 签发成功，本机严格校验通过', code == 0 and 'ACME 证书已就绪并通过校验' in out, out[-1500:])
+        if code == 0:
+            if 'ACME 证书已就绪' not in out:
+                print(sh('journalctl', '-u', 'sb6.service', '-n', '40', '--no-pager', '-o', 'cat')[1])
+                print((TEMP / 'pebble.log').read_text(errors='replace')[-3000:])
+            config_text = (ETC / 'config.json').read_text()
+            R.check('域名模式：服务端不含自签私钥，ACME 数据归服务用户所有',
+                    'PRIVATE KEY' not in config_text and owner(DATA / 'acme')[1] == 'sb6svc', owner(DATA))
+            links = (EXPORTS / 'links.txt').read_text()
+            R.check('域名模式：链接与客户端配置不含任何跳过校验/指纹参数，证书协议连域名',
+                    not any(x in links.lower() for x in ('insecure', 'pcs=', 'pinsha256')) and links.count(f'@{DOMAIN}:') == 5
+                    and 'certificate_public_key_sha256' not in (EXPORTS / 'sing-box.json').read_text()
+                    and 'fingerprint: "' not in (EXPORTS / 'mihomo.yaml').read_text().replace('client-fingerprint', ''))
+            traffic('域名模式（客户端严格校验证书链与域名）', udp=False)
+            wrong_name = {k: ({**v, 'tls': {**v['tls'], 'server_name': 'other.example.net'}} if k == 'trojan' else v) for k, v in exported().items()}
+            traffic('域名模式下 SNI/域名不符', ['trojan'], outbounds=wrong_name, expect=False)
+            R.check('status 显示 ACME 证书就绪', 'ACME 证书已就绪' in cli('status')[1])
+            code, out = cli('domain', 'none')
+            R.check('切回自签模式', code == 0 and 'certificate_public_key_sha256' in (EXPORTS / 'sing-box.json').read_text()
+                    and state()['settings']['domain'] == '', out[-400:])
+            traffic('切回自签后', ['hy2', 'trojan'], udp=False)
+            code, out = cli('domain', DOMAIN, '--skip-dns-check')
+            R.check('再切到域名模式（复用已签发证书）', code == 0 and 'ACME 证书已就绪' in out, out[-600:])
+            traffic('再切到域名模式后', ['tuic', 'anytls', 'ws'], udp=False)
+            R.check('域名模式 purge 后无残留', cli('uninstall', '--purge')[0] == 0 and absent())
+except Exception as exc:  # 测试 CA 环境自身搭建失败
+    R.check('Pebble 测试环境', False, f'{type(exc).__name__}: {exc}')
+finally:
+    pathlib.Path('/etc/hosts').write_text(hosts_before)
+    for name in ('sb6-ci-endpoint.crt', 'sb6-ci-root.crt'):
+        (CA_DIR / name).unlink(missing_ok=True)
+    sh('update-ca-certificates', '--fresh')
+    if not absent():
+        cli('uninstall', '--purge')
 
 R.finish('真机验收')

@@ -816,6 +816,28 @@ def require_installation():
         fail('未找到 SB6 安装。先运行: sudo bash sb6.sh install')
 
 
+def exec_tempdir():
+    """root 专用且允许执行文件的临时目录。/tmp 常被挂载为 noexec，所以逐个候选位置实际试跑。"""
+    for base in (None, '/var/tmp', '/var/lib', '/root'):
+        try:
+            temp = tempfile.TemporaryDirectory(prefix='sb6-', dir=base)
+        except OSError:
+            continue
+        probe = pathlib.Path(temp.name) / 'probe'
+        probe.write_text('#!/bin/sh
+exit 0
+')
+        probe.chmod(0o700)
+        try:
+            if subprocess.run([str(probe)], stdin=subprocess.DEVNULL).returncode == 0:
+                probe.unlink()
+                return temp
+        except OSError:
+            pass
+        temp.cleanup()
+    fail('找不到允许执行文件的临时目录（/tmp、/var/tmp、/var/lib、/root 均不可用）。')
+
+
 def check_config(binary, config, directory):
     path = pathlib.Path(directory) / 'check.json'
     atomic(path, dump(config))
@@ -842,6 +864,12 @@ def write_exports(state):
 
 def service_active():
     return run(['systemctl', 'is-active', '--quiet', UNIT.name], check=False).returncode == 0
+
+
+def start_service(restart=False):
+    """（重）启动服务。先清零 systemd 的启动频率计数：短时间内多次改配置不是崩溃循环，不应被限流拒绝。"""
+    run(['systemctl', 'reset-failed', UNIT.name], check=False)
+    return run(['systemctl', 'restart' if restart else 'start', UNIT.name], check=False, timeout=120).returncode == 0
 
 
 def tcp_open(port):
@@ -916,11 +944,10 @@ def apply(state):
     active = service_active()
     write_state_config(state, config)
     if active:
-        restarted = run(['systemctl', 'restart', UNIT.name], check=False, timeout=120).returncode == 0
-        if not (restarted and alive(state)):
+        if not (start_service(True) and alive(state)):
             atomic(ETC / 'state.json', old_state)
             atomic(ETC / 'config.json', old_config, 0o640, service_gid())
-            run(['systemctl', 'restart', UNIT.name], check=False, timeout=120)
+            start_service(True)
             fail('新配置未能正常启动，已回滚到原配置。排查: sudo sb6 logs')
     write_exports(state)
     say('已应用。' + ('' if active else '服务当前未运行，配置已写入；用 sudo sb6 start 启动。'))
@@ -1025,7 +1052,7 @@ def install(args):
     script = script_bytes()
     s = resolve_settings(args)
     probe_ports(s)
-    with tempfile.TemporaryDirectory(prefix='sb6-') as temp:
+    with exec_tempdir() as temp:
         binary = download_binary(temp, args.core_archive)
         state = new_state(s, binary)
         config = server_config(state)
@@ -1107,10 +1134,8 @@ def cmd_check(state, args):
 
 def cmd_start(state, args):
     run([BIN, 'check', '-c', ETC / 'config.json'])
-    run(['systemctl', 'enable', '--now', UNIT.name], timeout=120)
-    if args.command == 'restart':
-        run(['systemctl', 'restart', UNIT.name], timeout=120)
-    if not alive(state):
+    run(['systemctl', 'enable', UNIT.name], timeout=120)
+    if not (start_service(args.command == 'restart') and alive(state)):
         fail('服务未能正常启动。排查: sudo sb6 logs')
     say('服务运行中。', tls_status(state)[1])
 
@@ -1211,7 +1236,7 @@ def cmd_upgrade(state, args):
     gid = pwd.getpwnam(USER).pw_gid
     modes = [(0o755, None), (0o640, gid), (0o600, None), (0o644, None), (0o755, None)]
     active = service_active()
-    with tempfile.TemporaryDirectory(prefix='sb6-') as temp:
+    with exec_tempdir() as temp:
         binary = download_binary(temp, args.core_archive)
         check_config(binary, config, temp)
         check_config(binary, client_config(new), temp)
@@ -1221,16 +1246,14 @@ def cmd_upgrade(state, args):
             atomic(UNIT, unit_text(), 0o644)
             write_state_config(new, config)
             run(['systemctl', 'daemon-reload'])
-            if active:
-                run(['systemctl', 'restart', UNIT.name], timeout=120)
-                if not alive(new):
-                    fail('升级后服务未能正常启动。')
+            if active and not (start_service(True) and alive(new)):
+                fail('升级后服务未能正常启动。')
         except BaseException:
             for path, content, (mode, group) in zip(targets, backup, modes):
                 atomic(path, content, mode, group)
             run(['systemctl', 'daemon-reload'], check=False)
             if active:
-                run(['systemctl', 'restart', UNIT.name], check=False, timeout=120)
+                start_service(True)
             say('升级失败，已回滚到原版本。')
             raise
     write_exports(new)
