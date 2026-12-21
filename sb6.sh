@@ -824,9 +824,7 @@ def exec_tempdir():
         except OSError:
             continue
         probe = pathlib.Path(temp.name) / 'probe'
-        probe.write_text('#!/bin/sh
-exit 0
-')
+        probe.write_text('#!/bin/sh\nexit 0\n')
         probe.chmod(0o700)
         try:
             if subprocess.run([str(probe)], stdin=subprocess.DEVNULL).returncode == 0:
